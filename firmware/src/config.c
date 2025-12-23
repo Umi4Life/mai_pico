@@ -30,6 +30,7 @@ static mai_cfg_t default_cfg = {
     .rgb = {
         .per_button = 1,
         .per_cab = 1,
+        .buttons_seq = { -1, -1, -1, -1, -1, -1, -1, -1},
     },
     .alt = {
         .buttons = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },

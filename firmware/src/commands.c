@@ -15,6 +15,7 @@
 #include "config.h"
 #include "save.h"
 #include "cli.h"
+#include "rgb.h"
 
 #include "aime.h"
 #include "nfc.h"
@@ -30,6 +31,12 @@ static void disp_rgb()
            "  LED Number for Banner: %d\n",
             mai_cfg->rgb.per_button, mai_cfg->rgb.per_cab, mai_cfg->rgb.per_banner);
     printf("  Level: %d\n", mai_cfg->color.level);
+
+    printf("Sequence for Buttons: ");
+    for (int i = 0; i < 8; i++) {
+        printf(" %d", mai_cfg->rgb.buttons_seq[i]);
+    }
+    printf("\n");
 }
 
 static void print_sense_zone(const char *title, const int8_t *zones, int num)
@@ -200,6 +207,32 @@ static void handle_level(int argc, char *argv[])
     }
 
     mai_cfg->color.level = level;
+    config_changed();
+    disp_rgb();
+}
+
+static void handle_seq(int argc, char *argv[])
+{
+    const char *usage = "Usage: seq button 0 1 2 ... 7\n";
+    if (argc == 9) {
+        const char *choices[] = {"button"};
+        if (cli_match_prefix(choices, 1, argv[0]) < 0) {
+            printf(usage);
+            return;
+        }
+        for (int i = 0; i < 8; i++) {
+            int seq = cli_extract_non_neg_int(argv[i + 1], 0);
+            if ((seq < 0) || (seq > 7)) {
+                printf(usage);
+                return;
+            }
+            mai_cfg->rgb.buttons_seq[i] = seq;
+        }
+    } else {
+        printf(usage);
+        return;
+    }
+
     config_changed();
     disp_rgb();
 }
@@ -664,6 +697,7 @@ void commands_init()
     cli_register("display", handle_display, "Display all config.");
     cli_register("rgb", handle_rgb, "Set RGB LED number for main button and aux buttons.");
     cli_register("level", handle_level, "Set LED brightness level.");
+    cli_register("seq", handle_seq, "Set sequence of LED.");
     cli_register("stat", handle_stat, "Display or reset statistics.");
     cli_register("hid", handle_hid, "Set HID mode.");
     cli_register("filter", handle_filter, "Set pre-filter config.");

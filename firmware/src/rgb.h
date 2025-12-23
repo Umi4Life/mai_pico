@@ -23,5 +23,6 @@ void rgb_set_button(unsigned index, uint32_t color, uint8_t speed);
 void rgb_set_cab(unsigned index, uint32_t color);
 void rgb_set_banner(uint32_t color);
 void rgb_set_aime(uint32_t color);
+uint8_t button_seq_default(int id);
 
 #endif

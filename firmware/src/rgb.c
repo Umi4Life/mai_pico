@@ -29,7 +29,8 @@ static struct {
     uint16_t elapsed;
 } fade_ctx[LED_NUM];
 
-static const uint8_t button_led_map[] = RGB_BUTTON_MAP;
+static const uint8_t button_led_map_def[] = RGB_BUTTON_MAP;
+static uint8_t button_led_map_real[] = RGB_BUTTON_MAP;
 
 #define _MAP_LED(x) _MAKE_MAPPER(x)
 #define _MAKE_MAPPER(x) MAP_LED_##x
@@ -38,6 +39,8 @@ static const uint8_t button_led_map[] = RGB_BUTTON_MAP;
 
 #define REMAP_BUTTON_RGB _MAP_LED(BUTTON_RGB_ORDER)
 #define REMAP_TT_RGB _MAP_LED(TT_RGB_ORDER)
+
+#define BUTTON_LED_NUM (sizeof(button_led_map_def))
 
 static inline uint32_t _rgb32(uint32_t c1, uint32_t c2, uint32_t c3, bool gamma_fix)
 {
@@ -197,7 +200,17 @@ void rgb_set_button(unsigned index, uint32_t color, uint8_t speed)
     if (index >= 8) {
         return;
     }
-    set_color(button_led_map[index], color, speed);
+
+    for (int i = 0; i < BUTTON_LED_NUM; i++)
+    {
+        uint8_t seq = mai_cfg->rgb.buttons_seq[i];
+        if (seq < 0 || seq > 7) {
+            seq = button_led_map_def[i];
+        }
+        button_led_map_real[i] = seq;
+    }
+
+    set_color(button_led_map_real[index], color, speed);
 }
 
 void rgb_set_cab(unsigned index, uint32_t color)
@@ -230,4 +243,12 @@ void rgb_update()
 {
     fade_ctrl();
     drive_led();
+}
+
+uint8_t button_seq_default(int id)
+{
+    if (id >= BUTTON_LED_NUM) {
+        return 0xff;
+    }
+    return button_led_map_def[id];
 }

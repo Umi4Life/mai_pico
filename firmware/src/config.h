@@ -31,6 +31,7 @@ typedef struct __attribute__((packed)) {
         uint8_t per_button;
         uint8_t per_cab : 4;
         uint8_t per_banner : 4;
+        uint8_t buttons_seq[8];
     } rgb;
     struct {
         uint8_t buttons[12];
