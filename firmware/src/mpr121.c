@@ -162,6 +162,36 @@ uint16_t mpr121_touched(uint8_t addr)
     return touched;
 }
 
+bool mpr121_touched_ok(uint8_t addr, uint16_t *touched)
+{
+    return mpr121_read_many16(addr, MPR121_TOUCH_STATUS_REG, touched, 1);
+}
+
+static bool mpr121_read_baseline(uint8_t addr, uint8_t *buf, size_t n)
+{
+    return mpr121_read_many(addr, MPR121_BASELINE_VALUE_REG, buf, n);
+}
+
+/*
+ * Return true when baseline registers appear valid (not all 0x00 or all 0xFF).
+ * `num` is number of electrodes to check (12 or 10).
+ */
+bool mpr121_baseline_ready(uint8_t addr, int num)
+{
+    uint8_t b[12];
+    if (num > 12) num = 12;
+    if (!mpr121_read_baseline(addr, b, num)) return false;
+
+    int zeros = 0, ffs = 0;
+    for (int i = 0; i < num; i++) {
+        if (b[i] == 0x00) zeros++;
+        if (b[i] == 0xFF) ffs++;
+    }
+    if (zeros == num) return false;
+    if (ffs == num) return false;
+    return true;
+}
+
 bool mpr121_raw(uint8_t addr, uint16_t *raw, int num)
 {
     return mpr121_read_many16(addr, MPR121_ELECTRODE_FILTERED_DATA_REG, raw, num);
