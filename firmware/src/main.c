@@ -9,6 +9,7 @@
 
 #include "pico/stdio.h"
 #include "pico/stdlib.h"
+#include "pico/time.h"
 #include "bsp/board.h"
 #include "pico/multicore.h"
 #include "pico/bootrom.h"
@@ -134,10 +135,14 @@ static void runtime_ctrl()
 
 static void main_frame()
 {
-    static uint64_t next_frame = 0;
+    static absolute_time_t next_frame = {0};
+
+    if (to_us_since_boot(next_frame) == 0) {
+        next_frame = get_absolute_time();
+    }
 
     sleep_until(next_frame);
-    next_frame += 1000;
+    next_frame = make_timeout_time_us(1000);
 
     tud_task();
     io_update();
