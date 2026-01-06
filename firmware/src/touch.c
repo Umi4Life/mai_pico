@@ -25,6 +25,7 @@ static uint16_t touch[3];
 static unsigned touch_counts[36];
 static bool sensor_ok[3];
 static bool need_reconfig[3];
+static int all_fail_count = 0;
 typedef enum {
     REC_IDLE = 0,
     REC_UNSTICK,
@@ -275,6 +276,50 @@ static void recovery_apply_config_step(int m)
     sensor_ok[m] = true;
 }
 
+static void full_bus_recovery(void)
+{
+    // Deinit + unstick
+    deinit_i2c_and_unstick_bus();
+
+    // Re-init bus and all sensors
+    i2c_hw_init();
+    for (int m = 0; m < 3; m++) {
+        mpr121_init(MPR121_BASE_ADDR + m);
+    }
+
+    // Give sensors time to autocalibrate: poll baseline readiness a few times
+    for (int attempt = 0; attempt < 20; attempt++) {
+        bool any_ready = false;
+        for (int m = 0; m < 3; m++) {
+            int num = (m != 2) ? 12 : 10;
+            if (mpr121_baseline_ready(MPR121_BASE_ADDR + m, num)) {
+                any_ready = true;
+                break;
+            }
+        }
+        if (any_ready) break;
+        sleep_ms(10);
+    }
+
+    // Apply per-sensor config only to sensors that return non-all-zero raw data
+    for (int m = 0; m < 3; m++) {
+        int num = (m != 2) ? 12 : 10;
+        uint16_t rawprobe[12] = {0};
+        if (mpr121_raw(MPR121_BASE_ADDR + m, rawprobe, num)) {
+            bool all_zero = true;
+            for (int i = 0; i < num; i++) {
+                if (rawprobe[i] != 0) { all_zero = false; break; }
+            }
+            if (!all_zero) {
+                touch_update_config_sensor(m);
+                sensor_ok[m] = true;
+                rec_state[m] = REC_IDLE;
+                rec_attempts[m] = 0;
+            }
+        }
+    }
+}
+
 void touch_update()
 {
     for (int m = 0; m < 3; m++) {
@@ -313,6 +358,20 @@ void touch_update()
                 recovery_apply_config_step(m);
                 break;
             }
+    }
+
+    // global failure detector/recovery
+    bool any_ok = false;
+    for (int m = 0; m < 3; m++) if (sensor_ok[m]) { any_ok = true; break; }
+
+    if (!any_ok) {
+        all_fail_count++;
+        if (all_fail_count >= 3) {
+            full_bus_recovery();
+            all_fail_count = 0;
+        }
+    } else {
+        all_fail_count = 0;
     }
 
     remap_reading();
