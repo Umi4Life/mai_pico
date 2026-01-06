@@ -71,8 +71,11 @@ static bool touch_map_valid()
 
 static void config_loaded()
 {
-    if ((mai_cfg->sense.filter & 0x0f) > 3 ||
-        ((mai_cfg->sense.filter >> 4) & 0x0f) > 3) {
+    uint8_t ffi = (mai_cfg->sense.filter >> 6) & 0x03;
+    uint8_t sfi = (mai_cfg->sense.filter >> 4) & 0x03;
+    uint8_t intv = mai_cfg->sense.filter & 0x07;
+    if (ffi > 3 || sfi > 3 || intv > 7) {
+
         mai_cfg->sense = default_cfg.sense;
         config_changed();
     }
