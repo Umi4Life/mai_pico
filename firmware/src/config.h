@@ -43,7 +43,8 @@ typedef struct __attribute__((packed)) {
     struct {
         uint8_t main_button_active_high : 1;
         uint8_t aux_button_active_high : 1;
-        uint8_t unused_bits : 6;
+        uint8_t aime_disable : 1;
+        uint8_t unused_bits : 5;
         uint8_t reserved[3];
     } tweak;
     uint8_t reserved[8];
@@ -60,6 +61,11 @@ typedef struct {
 
 extern mai_cfg_t *mai_cfg;
 extern mai_runtime_t mai_runtime;
+
+static inline bool aime_reader_enabled(void)
+{
+    return !mai_cfg->tweak.aime_disable;
+}
 
 void config_init();
 void config_changed(); // Notify the config has changed

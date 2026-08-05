@@ -15,6 +15,7 @@
 #include "config.h"
 #include "save.h"
 #include "cli.h"
+#include "commands.h"
 
 #include "aime.h"
 #include "nfc.h"
@@ -72,7 +73,9 @@ static void disp_hid()
 static void disp_aime()
 {
     printf("[AIME]\n");
-    printf("  NFC Module: %s\n", nfc_module_name());
+    printf("  Reader: %s\n", aime_reader_enabled() ? "ON" : "OFF");
+    printf("  NFC Module: %s\n",
+           aime_reader_enabled() ? nfc_module_name() : "disabled");
     printf("  Virtual AIC: %s\n", mai_cfg->aime.virtual_aic ? "ON" : "OFF");
     printf("  Protocol Mode: %d\n", mai_cfg->aime.mode);
 }
@@ -204,6 +207,25 @@ static void handle_level(int argc, char *argv[])
     disp_rgb();
 }
 
+static void disp_stat_i2c(void)
+{
+    const touch_i2c_stats_t *stats = touch_i2c_stats();
+
+    printf("[Touch I2C]\n");
+    printf("  Poll failures: %lu\n", (unsigned long)stats->poll_failures);
+    printf("  Retry successes: %lu\n", (unsigned long)stats->retry_successes);
+    printf("  Bus recoveries: %lu\n", (unsigned long)stats->bus_recoveries);
+    printf("  Recovery successes: %lu\n", (unsigned long)stats->bus_recovery_successes);
+    printf("  Recovery failures: %lu\n", (unsigned long)stats->bus_recovery_failures);
+    for (int m = 0; m < 3; m++) {
+        printf("  Sensor %d init/read/verify failures: %lu/%lu/%lu\n",
+               m,
+               (unsigned long)stats->init_failures[m],
+               (unsigned long)stats->read_failures[m],
+               (unsigned long)stats->verify_failures[m]);
+    }
+}
+
 static void handle_stat(int argc, char *argv[])
 {
     if (argc == 0) {
@@ -221,8 +243,11 @@ static void handle_stat(int argc, char *argv[])
     } else if ((argc == 1) &&
                (strncasecmp(argv[0], "reset", strlen(argv[0])) == 0)) {
         touch_reset_stat();
+    } else if ((argc == 1) &&
+               (strncasecmp(argv[0], "i2c", strlen(argv[0])) == 0)) {
+        disp_stat_i2c();
     } else {
-        printf("Usage: stat [reset]\n");
+        printf("Usage: stat [reset|i2c]\n");
     }
 }
 
@@ -607,24 +632,43 @@ static bool handle_aime_virtual(const char *onoff)
     return true;
 }
 
+static bool handle_aime_reader(const char *onoff)
+{
+    if (strcasecmp(onoff, "on") == 0) {
+        if (mai_cfg->tweak.aime_disable) {
+            mai_cfg->tweak.aime_disable = 0;
+            mai_aime_enable_reader();
+        }
+    } else if (strcasecmp(onoff, "off") == 0) {
+        mai_cfg->tweak.aime_disable = 1;
+    } else {
+        return false;
+    }
+    config_changed();
+    return true;
+}
+
 static void handle_aime(int argc, char *argv[])
 {
     const char *usage = "Usage:\n"
                         "    aime mode <0|1>\n"
-                        "    aime virtual <on|off>\n";
+                        "    aime virtual <on|off>\n"
+                        "    aime reader <on|off>\n";
     if (argc != 2) {
         printf("%s", usage);
         return;
     }
 
-    const char *commands[] = { "mode", "virtual" };
-    int match = cli_match_prefix(commands, 2, argv[0]);
+    const char *commands[] = { "mode", "virtual", "reader" };
+    int match = cli_match_prefix(commands, 3, argv[0]);
     
     bool ok = false;
     if (match == 0) {
         ok = handle_aime_mode(argv[1]);
     } else if (match == 1) {
         ok = handle_aime_virtual(argv[1]);
+    } else if (match == 2) {
+        ok = handle_aime_reader(argv[1]);
     }
 
     if (ok) {

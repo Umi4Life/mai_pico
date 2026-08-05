@@ -79,15 +79,37 @@ static void run_lights()
     rgb_set_aime(aime_led_color());
 }
 
+static void main_frame(void);
+
 const int aime_intf = 3;
+
 static void cdc_aime_putc(uint8_t byte)
 {
     tud_cdc_n_write(aime_intf, &byte, 1);
     tud_cdc_n_write_flush(aime_intf);
 }
 
+static void mai_aime_setup_reader(void)
+{
+    nfc_attach_i2c(I2C_PORT);
+    nfc_init();
+    nfc_set_wait_loop(main_frame);
+    aime_init(cdc_aime_putc);
+    aime_sub_mode(mai_cfg->aime.mode);
+    aime_virtual_aic(mai_cfg->aime.virtual_aic);
+}
+
+void mai_aime_enable_reader(void)
+{
+    mai_aime_setup_reader();
+}
+
 static void aime_run()
 {
+    if (!aime_reader_enabled()) {
+        return;
+    }
+
     if (tud_cdc_n_available(aime_intf)) {
         uint8_t buf[32];
         uint32_t count = tud_cdc_n_read(aime_intf, buf, sizeof(buf));
@@ -152,6 +174,10 @@ static void main_frame()
     touch_update();
     button_update();
 
+    if (aime_reader_enabled() && touch_consume_nfc_reinit_request()) {
+        nfc_init();
+    }
+
     hid_update();
 
     cli_fps_count(0);
@@ -190,12 +216,9 @@ void init()
     button_init();
     rgb_init();
 
-    nfc_attach_i2c(I2C_PORT);
-    nfc_init();
-    nfc_set_wait_loop(main_frame);
-    aime_init(cdc_aime_putc);
-    aime_sub_mode(mai_cfg->aime.mode);
-    aime_virtual_aic(mai_cfg->aime.virtual_aic);
+    if (aime_reader_enabled()) {
+        mai_aime_setup_reader();
+    }
 
     cli_init("mai_pico>", "\n   << Mai Pico Controller >>\n"
                             " https://github.com/whowechina\n\n");

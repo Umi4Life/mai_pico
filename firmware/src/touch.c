@@ -8,37 +8,64 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <ctype.h>
 #include <stdbool.h>
 
 #include "bsp/board.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
+#include "pico/stdlib.h"
+#include "pico/time.h"
 
 #include "board_defs.h"
 
 #include "config.h"
 #include "mpr121.h"
+
 const int8_t *unmap_sense_to_raw(const int8_t* memsense);
+
+#define HEALTH_CHECK_INTERVAL_MS 500
+#define BUS_FAILURE_THRESHOLD 2
+#define BASELINE_MAX_ATTEMPTS 20
+#define RECOVERY_RETRY_BACKOFF_MS 100
+
+typedef enum {
+    BUS_REC_IDLE = 0,
+    BUS_REC_DEINIT,
+    BUS_REC_UNSTICK,
+    BUS_REC_REINIT_HW,
+    BUS_REC_INIT_SENSOR_0,
+    BUS_REC_INIT_SENSOR_1,
+    BUS_REC_INIT_SENSOR_2,
+    BUS_REC_WAIT_BASELINE,
+    BUS_REC_APPLY_CONFIG,
+    BUS_REC_VERIFY,
+    BUS_REC_RETRY
+} bus_recovery_state_t;
 
 static uint16_t touch[3];
 static unsigned touch_counts[36];
 static bool sensor_ok[3];
-static bool need_reconfig[3];
-static int all_fail_count = 0;
-typedef enum {
-    REC_IDLE = 0,
-    REC_UNSTICK,
-    REC_REINIT,
-    REC_POLL_BASELINE,
-    REC_RETRY_READ,
-    REC_APPLY_CONFIG
-} rec_state_t;
-
-static rec_state_t rec_state[3];
-static int rec_attempts[3];
-
 static uint8_t touch_map[] = TOUCH_MAP;
+
+static bus_recovery_state_t bus_rec_state = BUS_REC_IDLE;
+static absolute_time_t bus_rec_next_step;
+static unsigned consecutive_bus_failures;
+static int baseline_attempts;
+static bool nfc_reinit_pending;
+
+static touch_i2c_stats_t touch_stats;
+
+static absolute_time_t next_health_check;
+static int health_sensor;
+
+static uint64_t touch_reading;
+
+static int sensor_electrode_count(int m)
+{
+    return (m != 2) ? 12 : 10;
+}
 
 static void i2c_hw_init(void)
 {
@@ -49,19 +76,276 @@ static void i2c_hw_init(void)
     gpio_pull_up(I2C_SCL);
 }
 
+static void clear_touch_output(void)
+{
+    touch[0] = 0;
+    touch[1] = 0;
+    touch[2] = 0;
+    sensor_ok[0] = false;
+    sensor_ok[1] = false;
+    sensor_ok[2] = false;
+}
+
+static bool i2c_unstick_bus(void)
+{
+    i2c_deinit(I2C_PORT);
+
+    gpio_set_function(I2C_SCL, GPIO_FUNC_SIO);
+    gpio_set_function(I2C_SDA, GPIO_FUNC_SIO);
+
+    gpio_pull_up(I2C_SCL);
+    gpio_pull_up(I2C_SDA);
+
+    gpio_set_dir(I2C_SCL, GPIO_IN);
+    gpio_set_dir(I2C_SDA, GPIO_IN);
+    sleep_us(10);
+
+    for (int i = 0; i < 9 && !gpio_get(I2C_SDA); i++) {
+        gpio_set_dir(I2C_SCL, GPIO_OUT);
+        gpio_put(I2C_SCL, 0);
+        sleep_us(10);
+
+        gpio_set_dir(I2C_SCL, GPIO_IN);
+        sleep_us(10);
+    }
+
+    gpio_set_dir(I2C_SDA, GPIO_OUT);
+    gpio_put(I2C_SDA, 0);
+    sleep_us(10);
+
+    gpio_set_dir(I2C_SCL, GPIO_IN);
+    sleep_us(10);
+
+    gpio_set_dir(I2C_SDA, GPIO_IN);
+    sleep_us(10);
+
+    return gpio_get(I2C_SDA) && gpio_get(I2C_SCL);
+}
+
+static bool touch_update_config_sensor(int m)
+{
+    uint8_t addr = MPR121_BASE_ADDR + m;
+    bool ok = true;
+
+    ok = mpr121_debounce(addr,
+                         mai_cfg->sense.debounce_touch,
+                         mai_cfg->sense.debounce_release) && ok;
+    ok = mpr121_sense(addr,
+                      mai_cfg->sense.global,
+                      (int8_t*)unmap_sense_to_raw((const int8_t*)mai_cfg->sense.zones) + m * 12,
+                      sensor_electrode_count(m)) && ok;
+    ok = mpr121_filter(addr,
+                       mai_cfg->sense.filter >> 6,
+                       (mai_cfg->sense.filter >> 4) & 0x03,
+                       mai_cfg->sense.filter & 0x07) && ok;
+
+    sensor_ok[m] = ok;
+    return ok;
+}
+
+static bool all_baselines_ready(void)
+{
+    for (int m = 0; m < 3; m++) {
+        if (!mpr121_baseline_ready(MPR121_BASE_ADDR + m, sensor_electrode_count(m))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void touch_recovery_begin(void)
+{
+    touch_stats.bus_recoveries++;
+    clear_touch_output();
+    baseline_attempts = 0;
+    bus_rec_state = BUS_REC_DEINIT;
+}
+
+static bool touch_recovery_init_sensor(int m)
+{
+    uint8_t addr = MPR121_BASE_ADDR + m;
+
+    if (!mpr121_init(addr)) {
+        touch_stats.init_failures[m]++;
+        sensor_ok[m] = false;
+        return false;
+    }
+
+    sensor_ok[m] = true;
+    return true;
+}
+
+static void touch_recovery_step(void)
+{
+    switch (bus_rec_state) {
+        case BUS_REC_IDLE:
+            break;
+
+        case BUS_REC_DEINIT:
+            i2c_deinit(I2C_PORT);
+            bus_rec_state = BUS_REC_UNSTICK;
+            break;
+
+        case BUS_REC_UNSTICK:
+            if (!i2c_unstick_bus()) {
+                touch_stats.bus_recovery_failures++;
+                bus_rec_state = BUS_REC_RETRY;
+                bus_rec_next_step = make_timeout_time_ms(RECOVERY_RETRY_BACKOFF_MS);
+                break;
+            }
+            bus_rec_state = BUS_REC_REINIT_HW;
+            break;
+
+        case BUS_REC_REINIT_HW:
+            i2c_hw_init();
+            bus_rec_state = BUS_REC_INIT_SENSOR_0;
+            break;
+
+        case BUS_REC_INIT_SENSOR_0:
+            touch_recovery_init_sensor(0);
+            bus_rec_state = BUS_REC_INIT_SENSOR_1;
+            break;
+
+        case BUS_REC_INIT_SENSOR_1:
+            touch_recovery_init_sensor(1);
+            bus_rec_state = BUS_REC_INIT_SENSOR_2;
+            break;
+
+        case BUS_REC_INIT_SENSOR_2:
+            touch_recovery_init_sensor(2);
+            baseline_attempts = 0;
+            bus_rec_state = BUS_REC_WAIT_BASELINE;
+            bus_rec_next_step = make_timeout_time_ms(10);
+            break;
+
+        case BUS_REC_WAIT_BASELINE:
+            if (absolute_time_diff_us(get_absolute_time(), bus_rec_next_step) > 0) {
+                return;
+            }
+
+            if (all_baselines_ready()) {
+                bus_rec_state = BUS_REC_APPLY_CONFIG;
+            } else if (++baseline_attempts >= BASELINE_MAX_ATTEMPTS) {
+                bus_rec_state = BUS_REC_APPLY_CONFIG;
+            } else {
+                bus_rec_next_step = make_timeout_time_ms(10);
+            }
+            break;
+
+        case BUS_REC_APPLY_CONFIG:
+            for (int m = 0; m < 3; m++) {
+                touch_update_config_sensor(m);
+            }
+            bus_rec_state = BUS_REC_VERIFY;
+            break;
+
+        case BUS_REC_VERIFY: {
+            bool all_ok = true;
+            for (int m = 0; m < 3; m++) {
+                uint8_t addr = MPR121_BASE_ADDR + m;
+                if (!mpr121_verify(addr)) {
+                    touch_stats.verify_failures[m]++;
+                    sensor_ok[m] = false;
+                    all_ok = false;
+                } else {
+                    sensor_ok[m] = true;
+                }
+            }
+
+            if (all_ok) {
+                touch_stats.bus_recovery_successes++;
+                consecutive_bus_failures = 0;
+                nfc_reinit_pending = true;
+                bus_rec_state = BUS_REC_IDLE;
+            } else {
+                touch_stats.bus_recovery_failures++;
+                bus_rec_state = BUS_REC_RETRY;
+                bus_rec_next_step = make_timeout_time_ms(RECOVERY_RETRY_BACKOFF_MS);
+            }
+            break;
+        }
+
+        case BUS_REC_RETRY:
+            if (absolute_time_diff_us(get_absolute_time(), bus_rec_next_step) > 0) {
+                return;
+            }
+            baseline_attempts = 0;
+            clear_touch_output();
+            bus_rec_state = BUS_REC_DEINIT;
+            break;
+    }
+}
+
+static bool health_check_due(void)
+{
+    return absolute_time_diff_us(get_absolute_time(), next_health_check) <= 0;
+}
+
+static void perform_one_health_check_step(void)
+{
+    uint8_t oor = 0;
+    uint8_t addr = MPR121_BASE_ADDR + health_sensor;
+
+    if (!mpr121_read_reg(addr, 0x02, &oor)) {
+        touch_stats.read_failures[health_sensor]++;
+    }
+
+    health_sensor = (health_sensor + 1) % 3;
+    next_health_check = make_timeout_time_ms(HEALTH_CHECK_INTERVAL_MS);
+    (void)oor;
+}
+
+static void remap_reading(void)
+{
+    uint64_t map = 0;
+    for (int m = 0; m < 3; m++) {
+        for (int i = 0; i < 12; i++) {
+            if (touch[m] & (1 << i)) {
+                map |= 1ULL << touch_map[m * 12 + i];
+            }
+        }
+    }
+    touch_reading = map;
+}
+
+static void touch_stat(void)
+{
+    static uint64_t last_reading;
+
+    uint64_t just_touched = touch_reading & ~last_reading;
+    last_reading = touch_reading;
+
+    for (int i = 0; i < 34; i++) {
+        if (just_touched & (1ULL << i)) {
+            touch_counts[i]++;
+        }
+    }
+}
+
 void touch_sensor_init()
 {
     for (int m = 0; m < 3; m++) {
-        mpr121_init(MPR121_BASE_ADDR + m);
+        if (!mpr121_init(MPR121_BASE_ADDR + m)) {
+            touch_stats.init_failures[m]++;
+            sensor_ok[m] = false;
+        } else {
+            sensor_ok[m] = true;
+        }
     }
     touch_update_config();
 }
 
 void touch_init()
 {
-    i2c_hw_init();
+    memset(&touch_stats, 0, sizeof(touch_stats));
+    bus_rec_state = BUS_REC_IDLE;
+    consecutive_bus_failures = 0;
+    nfc_reinit_pending = false;
+    next_health_check = make_timeout_time_ms(HEALTH_CHECK_INTERVAL_MS);
+    health_sensor = 0;
 
-    touch_sensor_init();    
+    i2c_hw_init();
+    touch_sensor_init();
     memcpy(touch_map, mai_cfg->alt.touch, sizeof(touch_map));
 }
 
@@ -95,7 +379,7 @@ int touch_key_by_name(const char *name)
         return -1;
     }
     if ((zone == 2) && (id > 1)) {
-        return -1; // C1 and C2 only
+        return -1;
     }
     const int offsets[] = { 0, 8, 16, 18, 26 };
     return offsets[zone] + id;
@@ -128,254 +412,64 @@ void touch_set_map(unsigned sensor, unsigned key)
     }
 }
 
-static uint64_t touch_reading;
-
-static void remap_reading()
+static bool poll_touched(uint8_t addr, uint16_t *value, int sensor_idx)
 {
-    uint64_t map = 0;
-    for (int m = 0; m < 3; m++) {
-        for (int i = 0; i < 12; i++) {
-            if (touch[m] & (1 << i)) {
-                map |= 1ULL << touch_map[m * 12 + i];
-            }
-        }
-    }
-    touch_reading = map;
-}
-
-static void touch_stat()
-{
-    static uint64_t last_reading;
-
-    uint64_t just_touched = touch_reading & ~last_reading;
-    last_reading = touch_reading;
-
-    for (int i = 0; i < 34; i++) {
-        if (just_touched & (1ULL << i)) {
-            touch_counts[i]++;
-        }
-    }
-}
-
-/*
- * Try to unstuck the I2C bus by deinit, toggling SCL as GPIO up to 9 times,
- * then generate a STOP sequence. This helps slaves release SDA.
- */
-static void deinit_i2c_and_unstick_bus(void)
-{
-    i2c_deinit(I2C_PORT);
-
-    // Switch pins to SIO (GPIO) to bit-bang
-    gpio_set_function(I2C_SCL, GPIO_FUNC_SIO);
-    gpio_set_function(I2C_SDA, GPIO_FUNC_SIO);
-
-    gpio_pull_up(I2C_SDA);
-    gpio_pull_up(I2C_SCL);
-
-    gpio_set_dir(I2C_SCL, GPIO_OUT);
-    gpio_set_dir(I2C_SDA, GPIO_IN);
-
-    for (int i = 0; i < 9; i++) {
-        gpio_put(I2C_SCL, 0);
-        sleep_ms(1);
-        gpio_put(I2C_SCL, 1);
-        sleep_ms(1);
-    }
-
-    // Generate STOP: SDA low, SCL high, SDA high
-    gpio_set_dir(I2C_SDA, GPIO_OUT);
-    gpio_put(I2C_SDA, 0);
-    sleep_ms(1);
-    gpio_put(I2C_SCL, 1);
-    sleep_ms(1);
-    gpio_put(I2C_SDA, 1);
-    sleep_ms(1);
-}
-
-static void touch_update_config_sensor(int m)
-{
-    mpr121_debounce(MPR121_BASE_ADDR + m,
-                    mai_cfg->sense.debounce_touch,
-                    mai_cfg->sense.debounce_release);
-    mpr121_sense(MPR121_BASE_ADDR + m,
-                 mai_cfg->sense.global,
-                 (int8_t*)unmap_sense_to_raw((const int8_t*)mai_cfg->sense.zones) + m * 12,
-                 m != 2 ? 12 : 10);
-    mpr121_filter(MPR121_BASE_ADDR + m,
-                  mai_cfg->sense.filter >> 6,
-                  (mai_cfg->sense.filter >> 4) & 0x03,
-                  mai_cfg->sense.filter & 0x07);
-}
-
-static bool probe_all_zero(int m, int num)
-{
-    uint16_t rawprobe[12] = {0};
-    if (!mpr121_raw(MPR121_BASE_ADDR + m, rawprobe, num)) return true;
-    for (int i = 0; i < num; i++) {
-        if (rawprobe[i] != 0) return false;
-    }
-    return true;
-}
-
-static void start_recovery(int m)
-{
-    rec_state[m] = REC_UNSTICK;
-    rec_attempts[m] = 0;
-    sensor_ok[m] = false;
-    touch[m] = 0;
-}
-
-static void recovery_unstick_step(int m)
-{
-    deinit_i2c_and_unstick_bus();
-    rec_state[m] = REC_REINIT;
-}
-
-static void recovery_reinit_step(int m)
-{
-    i2c_hw_init();
-    mpr121_init(MPR121_BASE_ADDR + m);
-    rec_state[m] = REC_POLL_BASELINE;
-    rec_attempts[m] = 0;
-}
-
-static void recovery_poll_baseline_step(int m, int num)
-{
-    if (mpr121_baseline_ready(MPR121_BASE_ADDR + m, num)) {
-        rec_state[m] = REC_RETRY_READ;
-    } else {
-        rec_attempts[m]++;
-        if (rec_attempts[m] >= 10) rec_state[m] = REC_RETRY_READ;
-    }
-}
-
-static bool recovery_retry_read_step(int m, uint16_t *out_t)
-{
-    uint16_t tr = 0;
-    bool ok2 = mpr121_touched_ok(MPR121_BASE_ADDR + m, &tr);
-    if (ok2) {
-        *out_t = tr;
-        need_reconfig[m] = true;
-        rec_state[m] = REC_APPLY_CONFIG;
-        sensor_ok[m] = true;
-        touch[m] = (tr & 0x0fff);
+    if (mpr121_touched_ok(addr, value)) {
         return true;
-    } else {
-        rec_state[m] = REC_IDLE;
-        sensor_ok[m] = false;
-        touch[m] = 0;
-        return false;
-    }
-}
-
-static void recovery_apply_config_step(int m)
-{
-    touch_update_config_sensor(m);
-    rec_state[m] = REC_IDLE;
-    need_reconfig[m] = false;
-    sensor_ok[m] = true;
-}
-
-static void full_bus_recovery(void)
-{
-    // Deinit + unstick
-    deinit_i2c_and_unstick_bus();
-
-    // Re-init bus and all sensors
-    i2c_hw_init();
-    for (int m = 0; m < 3; m++) {
-        mpr121_init(MPR121_BASE_ADDR + m);
     }
 
-    // Give sensors time to autocalibrate: poll baseline readiness a few times
-    for (int attempt = 0; attempt < 20; attempt++) {
-        bool any_ready = false;
-        for (int m = 0; m < 3; m++) {
-            int num = (m != 2) ? 12 : 10;
-            if (mpr121_baseline_ready(MPR121_BASE_ADDR + m, num)) {
-                any_ready = true;
-                break;
-            }
-        }
-        if (any_ready) break;
-        sleep_ms(10);
+    sleep_us(50);
+    if (mpr121_touched_ok(addr, value)) {
+        touch_stats.retry_successes++;
+        return true;
     }
 
-    // Apply per-sensor config only to sensors that return non-all-zero raw data
-    for (int m = 0; m < 3; m++) {
-        int num = (m != 2) ? 12 : 10;
-        uint16_t rawprobe[12] = {0};
-        if (mpr121_raw(MPR121_BASE_ADDR + m, rawprobe, num)) {
-            bool all_zero = true;
-            for (int i = 0; i < num; i++) {
-                if (rawprobe[i] != 0) { all_zero = false; break; }
-            }
-            if (!all_zero) {
-                touch_update_config_sensor(m);
-                sensor_ok[m] = true;
-                rec_state[m] = REC_IDLE;
-                rec_attempts[m] = 0;
-            }
-        }
-    }
+    touch_stats.read_failures[sensor_idx]++;
+    return false;
 }
 
 void touch_update()
 {
-    for (int m = 0; m < 3; m++) {
-        need_reconfig[m] = false;
-
-        uint16_t t = 0;
-        bool ok = mpr121_touched_ok(MPR121_BASE_ADDR + m, &t);
-        int num = (m != 2) ? 12 : 10;
-
-        if (ok && !probe_all_zero(m, num)) {
-            rec_state[m] = REC_IDLE;
-            rec_attempts[m] = 0;
-            sensor_ok[m] = true;
-            touch[m] = (t & 0x0fff);
-            continue;
-        }
-
-        /* problem detected -> advance state machine one step */
-        switch (rec_state[m]) {
-            case REC_IDLE:
-                start_recovery(m);
-                break;
-            case REC_UNSTICK:
-                recovery_unstick_step(m);
-                break;
-            case REC_REINIT:
-                recovery_reinit_step(m);
-                break;
-            case REC_POLL_BASELINE:
-                recovery_poll_baseline_step(m, num);
-                break;
-            case REC_RETRY_READ:
-                recovery_retry_read_step(m, &t);
-                break;
-            case REC_APPLY_CONFIG:
-                recovery_apply_config_step(m);
-                break;
-            }
+    if (bus_rec_state != BUS_REC_IDLE) {
+        touch_recovery_step();
+        clear_touch_output();
+        remap_reading();
+        touch_stat();
+        return;
     }
 
-    // global failure detector/recovery
-    bool any_ok = false;
-    for (int m = 0; m < 3; m++) if (sensor_ok[m]) { any_ok = true; break; }
+    uint16_t next_touch[3] = {0};
 
-    if (!any_ok) {
-        all_fail_count++;
-        if (all_fail_count >= 3) {
-            full_bus_recovery();
-            all_fail_count = 0;
+    for (int m = 0; m < 3; m++) {
+        uint8_t addr = MPR121_BASE_ADDR + m;
+        uint16_t current_touch = 0;
+
+        if (!poll_touched(addr, &current_touch, m)) {
+            touch_stats.poll_failures++;
+            consecutive_bus_failures++;
+            clear_touch_output();
+
+            if (consecutive_bus_failures >= BUS_FAILURE_THRESHOLD) {
+                touch_recovery_begin();
+            }
+
+            remap_reading();
+            touch_stat();
+            return;
         }
-    } else {
-        all_fail_count = 0;
+
+        next_touch[m] = current_touch & 0x0fff;
+        sensor_ok[m] = true;
+    }
+
+    consecutive_bus_failures = 0;
+    memcpy(touch, next_touch, sizeof(touch));
+
+    if (health_check_due()) {
+        perform_one_health_check_step();
     }
 
     remap_reading();
-
     touch_stat();
 }
 
@@ -387,10 +481,23 @@ bool touch_sensor_ok(unsigned i)
     return false;
 }
 
+const touch_i2c_stats_t *touch_i2c_stats(void)
+{
+    return &touch_stats;
+}
+
+bool touch_consume_nfc_reinit_request(void)
+{
+    if (!nfc_reinit_pending) {
+        return false;
+    }
+    nfc_reinit_pending = false;
+    return true;
+}
+
 const uint16_t *touch_raw()
 {
     static uint16_t readout[36] = {0};
-    // Do not use readout as buffer directly, update readout with buffer when operation finishes
     uint16_t buf[36] = {0};
 
     for (int i = 0; i < 3; i++) {
@@ -408,14 +515,14 @@ const uint16_t *map_raw_to_zones(const uint16_t* raw)
     for (int i = 0; i < 34; i++) {
         zones[touch_map[i]] = raw[i];
     }
-    
+
     return zones;
 }
 
 const int8_t *unmap_sense_to_raw(const int8_t* memsense)
 {
     static int8_t outsense[36];
-    for(int i = 0; i < 34; i++) {
+    for (int i = 0; i < 34; i++) {
         outsense[i] = memsense[touch_map[i]];
     }
     return outsense;

@@ -1,6 +1,7 @@
 /*
  * Mai Pico Touch Keys
  * WHowe <github.com/whowechina>
+ * 
  */
 
 #ifndef TOUCH_H
@@ -17,6 +18,17 @@ enum touch_keys {
     XX = 255
 };
 
+typedef struct {
+    uint32_t poll_failures;
+    uint32_t retry_successes;
+    uint32_t bus_recoveries;
+    uint32_t bus_recovery_successes;
+    uint32_t bus_recovery_failures;
+    uint32_t init_failures[3];
+    uint32_t read_failures[3];
+    uint32_t verify_failures[3];
+} touch_i2c_stats_t;
+
 const char *touch_key_name(unsigned key);
 int touch_key_by_name(const char *name);
 int touch_key_channel(unsigned key);
@@ -32,6 +44,8 @@ void touch_set_map(unsigned sensor, unsigned key);
 const uint16_t *touch_raw();
 const uint16_t *map_raw_to_zones(const uint16_t *raw);
 bool touch_sensor_ok(unsigned i);
+const touch_i2c_stats_t *touch_i2c_stats(void);
+bool touch_consume_nfc_reinit_request(void);
 
 void touch_update_config();
 unsigned touch_count(unsigned key);
